@@ -7,36 +7,69 @@ ls -la ./logs/archive/*.zip | tail -3
 ARCHIVE="./logs/archive/run_YYYYMMDD_HHMMSS_XXXXXXXX.zip"
 ```
 
-HH is in GMT from LAS. User is in Mountain.
+Archive timestamps and filename hours are UTC. The user is in US/Mountain.
 
 ## Preferred: Python Script
 
 **Use `scripts/analyze_archive.py` instead of manual unzip/jq commands.**
 
 ```bash
-# Summary (routing, artifacts, tool counts)
-python scripts/analyze_archive.py ./logs/archive/run_*.zip
+# Summary (routing, artifacts, tool counts); quote the glob for script-side selection
+python scripts/analyze_archive.py './logs/archive/run_*.zip'
 
 # Show LLM traces with tool calls
-python scripts/analyze_archive.py $ARCHIVE traces
+python scripts/analyze_archive.py "$ARCHIVE" traces
 
 # Count tool calls by type (catches missing move_file/create_directory)
-python scripts/analyze_archive.py $ARCHIVE tools
+python scripts/analyze_archive.py "$ARCHIVE" tools
 
 # Show concurrent batch analysis (iteration grouping, batch sizes)
-python scripts/analyze_archive.py $ARCHIVE concurrency
+python scripts/analyze_archive.py "$ARCHIVE" concurrency
 
-# Show full prompt for a specific step (e.g., Router = step 1)
-python scripts/analyze_archive.py $ARCHIVE prompt 1
+# Show full prompt for a specific step (choose its index from traces)
+python scripts/analyze_archive.py "$ARCHIVE" prompt 1
 
 # Compare two archives
-python scripts/analyze_archive.py $ARCHIVE compare ./logs/archive/other_run.zip
+python scripts/analyze_archive.py "$ARCHIVE" compare ./logs/archive/other_run.zip
 
 # Show Exit Interview details
-python scripts/analyze_archive.py $ARCHIVE ei
+python scripts/analyze_archive.py "$ARCHIVE" ei
 ```
 
-The script handles glob patterns (`run_*.zip` → uses most recent match) and presents data cleanly without jq gymnastics.
+The script handles a **quoted** glob (`'./logs/archive/run_*.zip'`) by selecting the last lexicographically sorted match (latest for timestamped run filenames, not by mtime). An unquoted glob is expanded by the shell into separate arguments and can be misread as a command. Use an exact archive path for reproducible analysis.
+
+### Current and legacy tool traces
+
+`summary`, `tools`, `concurrency`, and both sides of `compare` share the same selection rule:
+
+- Prefer `final_state.json` → `scratchpad.react_trace` whenever the field is present.
+- A valid empty list means zero recorded tool entries; do not merge or fall back to old copies in artifacts.
+- The current field must be a list of objects. Null, a scalar/object instead of a list, or a non-object list member raises `ValueError: Invalid final_state.scratchpad.react_trace: expected a list of objects` (CLI exits nonzero). This is invalid data, not evidence of zero tool use.
+- Only when the current field is absent, read legacy `artifacts.resume_trace` and `artifacts.research_trace_N` lists. All legacy traces are counted, with iteration grouping kept separate per trace; there is no limit on N. Legacy entries may use `tool`/`args` instead of `tool_call.name`/`tool_call.args`.
+
+These counts cover the selected final-state trace, **not necessarily the whole run**: current ReAct traces reset per invocation. `traces` independently reads `llm_traces.jsonl`; it does not use this fallback or infer executed ReAct tools from model responses. For absent/empty tool traces, `concurrency` reports `No tool trace entries found in final_state.`
+
+### Fresh synthetic PONG readback — 2026-12-01 UTC
+
+Source: active `logs/archive/run_20261201_170438_5bb79aea.zip`, full run ID `5bb79aea-836c-448d-aa35-0e329202a2db`, manifest timestamp `2026-12-01T17:04:38.270782Z`. This authorized synthetic request was `Reply with PONG only.`; the archive was read without modification.
+
+```bash
+ARCHIVE='./logs/archive/run_20261201_170438_5bb79aea.zip'
+python scripts/analyze_archive.py "$ARCHIVE" summary
+python scripts/analyze_archive.py "$ARCHIVE" traces
+python scripts/analyze_archive.py "$ARCHIVE" tools
+python scripts/analyze_archive.py "$ARCHIVE" concurrency
+```
+
+Observed route: `triage_architect → facilitator_specialist → router_specialist → default_responder_specialist`; termination `success`. In `llm_traces.jsonl`, zero-based trace index **3** is the generator: `default_responder_specialist`, recorded `model_id` **`nvidia/nemotron-3-nano`**, latency `2429ms`, exact `response_text` **`PONG`**, producing `final_user_response.md` (also exactly four bytes, `PONG`). Triage's earlier JSON contains `reasoning: "PONG"`, but is not the final response.
+
+Attribution procedure: correlate the exact response and `artifacts_produced` in `llm_traces.jsonl` with the first appearance of `final_user_response.md` in `state_timeline.jsonl` (fourth row). Distinguish generation from later messages in `final_state.json`: End packages the existing response; Archiver records it. Neither is an additional generator in the four-row trace. The `use_simple_chat` request flag does not establish the route: no chat specialist or progenitor appears here. A recorded model label does not prove the serving host, profile, or hardware.
+
+This run has no `scratchpad.react_trace`: `tools` reports `Total: 0 tool calls` (plus its existing filesystem-tool warning), and `concurrency` reports no tool trace entries. It verifies archive reading and PONG attribution, **not ReAct tool execution or concurrent batches**. Those paths are covered by synthetic sequential/grouped trace fixtures in `tests/test_analyze_archive.py`, runnable without LAS startup or dependencies:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_analyze_archive.py' -v
+```
 
 ---
 
@@ -102,7 +135,7 @@ unzip -p $ARCHIVE final_state.json | jq '.scratchpad.react_trace[] | {iteration,
 Since Phase 0.9, PD can return multiple tool calls per response. These execute concurrently via `ThreadPoolExecutor` and share the same `iteration` number in the trace. Use the script's `concurrency` command:
 
 ```bash
-python scripts/analyze_archive.py $ARCHIVE concurrency
+python scripts/analyze_archive.py "$ARCHIVE" concurrency
 ```
 
 Example output:

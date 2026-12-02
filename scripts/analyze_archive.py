@@ -16,9 +16,9 @@ Commands:
 
 Examples:
     python scripts/analyze_archive.py ./logs/archive/run_20260205_110024_9c03f0e0.zip
-    python scripts/analyze_archive.py ./logs/archive/run_*.zip tools
-    python scripts/analyze_archive.py ./logs/archive/run_*.zip concurrency
-    python scripts/analyze_archive.py ./logs/archive/run_*.zip prompt 3
+    python scripts/analyze_archive.py './logs/archive/run_*.zip' tools
+    python scripts/analyze_archive.py './logs/archive/run_*.zip' concurrency
+    python scripts/analyze_archive.py './logs/archive/run_*.zip' prompt 3
 """
 
 import json
@@ -28,15 +28,24 @@ from pathlib import Path
 from collections import Counter
 
 
-def _get_trace_entries(artifacts: dict) -> dict:
-    """Get trace entries keyed by trace name.
+def _get_trace_entries(final_state: dict) -> dict:
+    """Get tool trace entries keyed by name, preferring scratchpad.react_trace.
 
-    Supports both new format (single 'resume_trace') and legacy
-    ('research_trace_N' per invocation).  Returns a dict of
-    {trace_name: [entries]} so callers can iterate uniformly.
+    A present current trace must be a list of objects (including an empty list).
+    Invalid current data raises ValueError, never falling back to stale copies.
+    Only when absent, collect legacy artifacts.resume_trace/research_trace_N,
+    preserving counts across all legacy traces.
     """
+    scratchpad = final_state.get("scratchpad", {})
+    if "react_trace" in scratchpad:
+        entries = scratchpad["react_trace"]
+        if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+            raise ValueError("Invalid final_state.scratchpad.react_trace: expected a list of objects")
+        return {"react_trace": entries}
+
+    artifacts = final_state.get("artifacts", {})
     traces = {}
-    # New format: single accumulated trace
+    # Legacy format: single accumulated trace
     if "resume_trace" in artifacts and isinstance(artifacts["resume_trace"], list):
         traces["resume_trace"] = artifacts["resume_trace"]
     # Legacy format: indexed per invocation
@@ -101,18 +110,10 @@ def cmd_summary(data: dict):
     for a in artifacts:
         print(f"  - {a.get('filename', '?')} ({a.get('size_bytes', 0)} bytes)")
 
-    # Tool call summary
-    traces = data.get('llm_traces.jsonl', [])
+    # Tool call summary from the final state's current or legacy tool traces
     tool_counts = Counter()
-    for trace in traces:
-        # From research_trace in final_state
-        pass
-
     final_state = data.get('final_state.json', {})
-    artifacts_data = final_state.get('artifacts', {})
-
-    # Count tool calls from traces
-    for _name, entries in _get_trace_entries(artifacts_data).items():
+    for _name, entries in _get_trace_entries(final_state).items():
         for entry in entries:
             if isinstance(entry, dict):
                 tool_counts[_entry_tool_name(entry)] += 1
@@ -148,12 +149,11 @@ def cmd_traces(data: dict):
 def cmd_tools(data: dict):
     """Count all tool calls."""
     final_state = data.get('final_state.json', {})
-    artifacts = final_state.get('artifacts', {})
 
     tool_counts = Counter()
     tool_examples = {}
 
-    for _name, entries in _get_trace_entries(artifacts).items():
+    for _name, entries in _get_trace_entries(final_state).items():
         for entry in entries:
             if isinstance(entry, dict):
                 tool = _entry_tool_name(entry)
@@ -181,17 +181,15 @@ def cmd_tools(data: dict):
 def cmd_concurrency(data: dict):
     """Show concurrent batch analysis per iteration.
 
-    Groups trace entries by iteration number within each research_trace.
+    Groups trace entries by iteration number within each selected tool trace.
     Entries sharing the same iteration were dispatched concurrently via
     ThreadPoolExecutor in execute_with_tools().
     """
     final_state = data.get('final_state.json', {})
-    artifacts = final_state.get('artifacts', {})
+    all_traces = _get_trace_entries(final_state)
 
-    all_traces = _get_trace_entries(artifacts)
-
-    if not all_traces:
-        print("No traces found in artifacts.")
+    if not any(all_traces.values()):
+        print("No tool trace entries found in final_state.")
         return
 
     total_iterations = 0
@@ -275,9 +273,8 @@ def cmd_compare(data1: dict, path2: str):
     # Compare tool counts
     def get_tool_counts(data):
         final_state = data.get('final_state.json', {})
-        artifacts = final_state.get('artifacts', {})
         counts = Counter()
-        for _name, entries in _get_trace_entries(artifacts).items():
+        for _name, entries in _get_trace_entries(final_state).items():
             for entry in entries:
                 if isinstance(entry, dict):
                     counts[_entry_tool_name(entry)] += 1
