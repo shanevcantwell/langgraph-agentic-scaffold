@@ -21,98 +21,33 @@ The observability layer is mounted as a FastAPI `APIRouter` — same process, cl
 
 ## Core Endpoints
 
-### POST /v1/graph/stream
+### POST /v1/graph/stream/events
 
-**Primary endpoint.** Streams workflow execution via Server-Sent Events (SSE).
+Start a workflow and read its native LAS event stream. The [route handlers and request models](../app/src/api.py) define this route and the synchronous alternative below.
 
-**Request:**
+**Request:** `InvokeRequest` requires `input_prompt` (string). Optional inputs include `text_to_process` (text), `image_to_process` (image supplied as a string) and `use_simple_chat` (boolean, default `false`). Streaming also passes through `conversation_id` and `prior_messages` (list of message dictionaries).
+
 ```json
-{
-  "input_prompt": "What is the capital of France?",
-  "text_to_process": null,
-  "image_to_process": null,
-  "use_simple_chat": false
-}
+{"input_prompt": "What is the capital of France?", "use_simple_chat": true}
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `input_prompt` | string | Required. User prompt to process |
-| `text_to_process` | string | Optional. Uploaded document content |
-| `image_to_process` | string | Optional. Base64-encoded image |
-| `use_simple_chat` | boolean | If true, use single ChatSpecialist; if false, use tiered chat (parallel progenitors) |
+**Response:** `text/event-stream`. Each `data:` line contains one JSON [AgUiEvent](../app/src/interface/ag_ui_schema.py): `id`, nullable `run_id`, `type`, `timestamp`, `source` and a `data` dictionary whose contents depend on `type`. For example:
 
-**Response:** SSE stream with events:
-
-```
-data: {"run_id": "abc123"}
-
-data: {"status": "Executing specialist: triage_architect...", "logs": "Entering node: triage_architect"}
-
-data: {"status": "Executing specialist: router_specialist...", "logs": "Entering node: router_specialist"}
-
-data: {"status": "Workflow complete.", "final_state": {...}, "archive": "...", "html": "..."}
+```text
+data: {"id":"evt-1","run_id":"abc123","type":"workflow_start","timestamp":"2026-02-20T12:00:00","source":"system","data":{"run_id":"abc123"}}
 ```
 
-**Event Types:**
+Read `state_snapshot` for timeline entries, `status_update` for `data.status` and `error` for node errors in `data.error` / `data.error_report`. On normal exhaustion the [translator](../app/src/interface/translator.py) emits `workflow_end`: `data.final_state` is a **summary** when state accumulated (routing history, artifact names, message summaries, etc.); without state there is only `data.status`. On interrupt, `clarification_required` ends the stream **without** `workflow_end`; keep `data.thread_id` for resume.
 
-| Event | Description |
-|-------|-------------|
-| `run_id` | First event. LangSmith trace ID for this run |
-| `status` | Specialist execution update. Format: `Executing specialist: <name>...` |
-| `logs` | Node entry log. Format: `Entering node: <name>` |
-| `error` | Error during execution |
-| `error_report` | Detailed error report from scratchpad |
-| `final_state` | Terminal event with workflow results |
-
-**Final State Structure:**
-```json
-{
-  "routing_history": ["triage_architect", "router_specialist", "chat_specialist", "end_specialist"],
-  "turn_count": 4,
-  "task_is_complete": true,
-  "next_specialist": null,
-  "recommended_specialists": null,
-  "error_report": null,
-  "artifacts": ["archive_report.md"],
-  "scratchpad": {},
-  "messages_summary": [
-    {"type": "human", "content": "What is the capital of France?"},
-    {"type": "ai", "content": "The capital of France is Paris."}
-  ]
-}
-```
+**Legacy CLI:** The [`stream` and `distill` commands](../app/src/cli.py) still post to `/v1/graph/stream` and wait for a `FINAL_STATE::` line. That route is not registered. Changing just the URL will not fix the parser: the native stream sends AG-UI events, not that sentinel or OpenAI `[DONE]`.
 
 ---
 
 ### POST /v1/graph/invoke
 
-**Synchronous invocation.** Returns full result after workflow completes.
+**Synchronous alternative.** Uses the same `InvokeRequest`. The sync handler honors `subagent` and `parent_run_id`, not the streaming conversation fields; the streaming handler does not use the subagent or parent fields.
 
-**Request:** Same as `/v1/graph/stream`
-
-**Response:**
-```json
-{
-  "final_output": {
-    "messages": [...],
-    "artifacts": {...},
-    "routing_history": [...],
-    "turn_count": 4,
-    "task_is_complete": true
-  }
-}
-```
-
----
-
-### POST /v1/graph/stream/events
-
-**Standardized AG-UI event stream.** Same as `/stream` but uses AG-UI event schema.
-
-**Request:** Same as `/v1/graph/stream`
-
-**Response:** SSE with `AgUiEvent` Pydantic models (JSON serialized).
+**Response:** A JSON object with a `final_output` dictionary, normally the serialized full state. With `subagent: true` the concise response looks like `{"final_output":{"result":"Paris"}}`. A workflow error can arrive inside `final_output` (`error_report` or a runner `error`); HTTP 200 is not by itself a successful workflow verdict. The CLI `invoke --json-only` prints the inner dictionary, not the HTTP envelope.
 
 ---
 
@@ -120,7 +55,7 @@ data: {"status": "Workflow complete.", "final_state": {...}, "archive": "...", "
 
 ### POST /v1/chat/completions
 
-**OpenAI-compatible chat endpoint.** Supports streaming and sync. Produces spec-compliant responses with no vendor extensions.
+**OpenAI-compatible chat endpoint.** Supports streaming and sync. Its stream uses chat completion chunks (which may include `delta.reasoning_content`) and a final `[DONE]`, not LAS AG-UI events.
 
 The `model` field is a routing profile selector, not an LLM model identifier.
 
@@ -171,7 +106,7 @@ data: [DONE]
 
 ### POST /v1/graph/cancel/{run_id}
 
-**Cancel running workflow.**
+**Request cancellation.** LAS marks the run ID and its registered descendants for cooperative cancellation. It does not check that the ID exists or wait for an in-flight tool or inference call to stop. The response acknowledges the request only.
 
 **Response:**
 ```json
@@ -182,7 +117,7 @@ data: [DONE]
 
 ### POST /v1/graph/resume
 
-**Resume interrupted workflow.** (ADR-CORE-018)
+**Resume a checkpointed workflow.** Use the `thread_id` from the `clarification_required` event and the user’s answer. Both fields are required strings.
 
 **Request:**
 ```json
@@ -192,13 +127,7 @@ data: [DONE]
 }
 ```
 
-**Response:**
-```json
-{
-  "status": "Workflow resumed successfully",
-  "final_state": {...}
-}
-```
+**Response:** `text/event-stream`, using the same AG-UI formatter as `POST /v1/graph/stream/events` for the resumed portion. Consume events by `type` and `data`; there is no synchronous resume-status JSON. The resumed stream need not emit `workflow_start` or populate `run_id`.
 
 ---
 
@@ -276,7 +205,7 @@ All observability endpoints are served by `app/src/observability/router.py` (mou
 
 **SSE stream for headless observation (#267).** Receives AG-UI events in real time for an active run. Raw LangGraph events are pushed by the chat head's tee and translated to AG-UI format.
 
-**Response:** SSE with `AgUiEvent` Pydantic models (JSON serialized). Sentinel `None` signals end-of-stream.
+**Response:** `text/event-stream` with JSON `AgUiEvent` records, or HTTP 404 if the run is not active. The [observability router](../app/src/observability/router.py) consumes the queue’s `None` sentinel internally; no `None` or `null` record goes to the client.
 
 ---
 
@@ -338,56 +267,36 @@ All observability endpoints are served by `app/src/observability/router.py` (mou
 ## SSE Parsing Example
 
 ```python
-import httpx
 import json
+import httpx
 
 def stream_workflow(prompt: str):
-    """Stream workflow execution and parse SSE events."""
     with httpx.stream(
-        "POST",
-        "http://localhost:8000/v1/graph/stream",
-        json={"input_prompt": prompt}
+        "POST", "http://localhost:8000/v1/graph/stream/events",
+        json={"input_prompt": prompt}, timeout=httpx.Timeout(300.0, connect=5.0),
     ) as response:
+        response.raise_for_status()
         for line in response.iter_lines():
-            if not line.startswith("data:"):
-                continue
-
-            data = json.loads(line[5:].strip())
-
-            if "run_id" in data:
-                print(f"Run ID: {data['run_id']}")
-
-            if "status" in data:
-                print(f"Status: {data['status']}")
-
-            if "final_state" in data:
-                print(f"Done. History: {data['final_state']['routing_history']}")
-                return data['final_state']
+            if line.startswith("data:"):
+                event = json.loads(line[5:])
+                kind, data = event["type"], event["data"]
+                if kind == "error":
+                    print("Node error:", data.get("error_report") or data.get("error"))
+                elif kind == "clarification_required":
+                    print("Paused:", data)  # includes thread_id for resume
+                    return
+                elif kind == "workflow_end":
+                    print(data["status"], data.get("final_state"))
+                    return
+        raise RuntimeError("Stream closed without a terminal or pause event")
 ```
 
 ---
 
 ## Error Handling
 
-All errors return appropriate HTTP status codes:
-
-| Code | Meaning |
-|------|---------|
-| 200 | Success (streaming started or completed) |
-| 400 | Bad request (invalid parameters) |
-| 422 | Validation error (Pydantic) |
-| 500 | Internal error (workflow failure) |
-| 503 | Service unavailable (runner not initialized) |
-
-Errors during streaming are emitted as SSE events:
-```
-data: {"error": "Error message", "error_report": "Detailed report..."}
-```
-
----
+Check the HTTP status before reading a body (e.g., 422 for an invalid request, 503 when the streaming handler has no runner). Once SSE has started, HTTP 200 means the stream opened, not that the workflow succeeded. Inspect AG-UI `error` events and the terminal or pause event. A disconnect or a client-side timeout without either is not confirmation of completion or cancellation.
 
 ## Testing
 
-Flow tests use this API with zero mocks. See:
-- [app/tests/integration/test_flows.py](../app/tests/integration/test_flows.py) - Flow validation tests
-- [app/tests/integration/test_api_streaming_integration.py](../app/tests/integration/test_api_streaming_integration.py) - Streaming tests
+See [API route tests](../app/tests/unit/test_api.py) for the native event stream and [translator tests](../app/tests/unit/test_ag_ui_translator.py) for node errors, interrupts and workflow end payloads. These are source examples, not a check of a running service.

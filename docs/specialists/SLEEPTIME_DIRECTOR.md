@@ -3,13 +3,13 @@
 **Purpose:** Technical briefing on the SleeptimeDirector's role as a background orchestration agent.
 **Audience:** Developers, architects, or AI agents integrating with or extending LAS.
 **Updated:** 2026-02-20
-**Status:** Design Profile — not yet implemented. Tier 1/2 eval scripts written (uncommitted). Grounded in smoke-tested infrastructure.
+**Status:** Design, not an implemented LAS director or tournament endpoint. The CLI and MCP examples below distinguish existing Prompt Prix interfaces from proposed LAS orchestration.
 
 ---
 
 ## Executive Summary
 
-The **SleeptimeDirector** is a ReAct-enabled orchestration agent that sits **outside** the main graph and evaluates model fitness for specialist roles. It runs during idle time (overnight, on-demand) and produces ranking artifacts for human review.
+The proposed **SleeptimeDirector** is a ReAct-enabled orchestration agent that sits **outside** the main graph and evaluates model fitness for specialist roles. It runs during idle time (overnight, on-demand) and produces ranking artifacts for human review.
 
 Key characteristics:
 - **External agent, not a specialist** — does not participate in the graph lifecycle (no SafeExecutor, no Router routing)
@@ -49,7 +49,7 @@ The SleeptimeDirector occupies the same position as the Facilitation Agent (ADR-
 | State handling | Fresh GraphState per invocation | Fresh GraphState per invocation |
 | Trigger | Task completion failure | Explicit, scheduled, or event-driven |
 
-Both inherit from a shared `BaseOrchestrationAgent` that provides: invoke LAS via API, parse results, call MCP tools, own ReAct loop with own termination logic.
+The design calls for a shared `BaseOrchestrationAgent` that would provide: invoke LAS via API, parse results, call MCP tools, own ReAct loop with own termination logic.
 
 ### Process Hosting (Recommended: Same Process)
 
@@ -59,7 +59,7 @@ Risk: crashed sleeptime could affect interactive graph. Mitigation: asyncio task
 
 ---
 
-## What the SleeptimeDirector Actually Does
+## Proposed Evaluation Pipeline
 
 ### The Three-Tier Evaluation Pipeline
 
@@ -100,43 +100,48 @@ class TournamentConfig:
 
 ### Tier 1 Execution: CLI Battery
 
-Calls prompt-prix CLI via docker exec (not MCP — batteries are batch-level, not iteration-level):
+Tier 1 proposes running the existing Prix **CLI**, not calling a LAS battery RPC or a Prix MCP `battery` tool. Run this example from the LAS root with `prompt-prix-cli` on `PATH` and `MODEL_ID` set to an available Prix model. If using `docker exec` instead, `--tests` must name a file **inside** the container: the [optional Compose profile](../../docker-compose.yml) mounts `./tests/prompt-prix`, not the tracked `app/tests/prompt-prix` directory used here.
 
 ```python
-async def _run_tier1(self, config: TournamentConfig) -> dict:
-    cmd = [
-        "docker", "exec", "prompt-prix-mcp",
-        "prompt-prix-cli", "run-battery",
-        "--tests", str(config.test_cases),
-        "--models", ",".join(config.candidate_models),
-        "--runs", str(config.seeds_per_test),
-        "--output-format", "json"
-    ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    stdout, stderr = await proc.communicate()
-    return json.loads(stdout)
+import json
+import os
+import subprocess
+
+runs = 1  # Set to 2 or more for a consistency report.
+proc = subprocess.run([
+    "prompt-prix-cli", "run-battery",
+    "--tests", "app/tests/prompt-prix/router_tests_bfcl.jsonl",
+    "--models", os.environ["MODEL_ID"], "--runs", str(runs),
+], check=True, stdout=subprocess.PIPE, text=True)  # progress/diagnostics stay on stderr
+report = json.loads(proc.stdout)
+if runs == 1:
+    cells = ((r["test_id"], r["model_id"], r) for r in report["results"])
+else:
+    cells = ((g["test_id"], g["model_id"], r) for g in report["aggregates"] for r in g["results"])
+for test, model, cell in cells:
+    print(test, model, cell["status"], cell["error"] or cell["failure_reason"] or "")
 ```
 
-**Proven:** 3 models x 15 tests completed in ~90 seconds via this path.
+The CLI writes JSON to stdout by default (`-o FILE` writes it to a file instead). There is no `--output-format` flag. Exit 2 indicates a usage error; exit 1 covers failures such as unavailable models, unreadable tests or no runner state. `check=True` raises on nonzero exit before parsing stdout. Exit 0 means the report was exported, **not** that every cell passed.
 
-### Tier 2 Execution: Director-Mediated React Loop
+| Runs | JSON report |
+|------|-------------|
+| Single (default) | `tests`, `models`, `results[]`. Each result has `test_id`, `model_id`, `status`, `response`, `latency_ms`, `judge_latency_ms`, `error`, `failure_reason`. |
+| Repeat (`--runs N`, N > 1) | `tests`, `models`, `runs_total`, `aggregates[]`. Each aggregate has `test_id`, `model_id`, `status`, `passes`, `total`, `avg_latency_ms` and `results[]`; each run has `status`, `response`, `latency_ms`, `error`, `failure_reason`. |
 
-Uses prompt-prix MCP's `react_step` in tool-forwarding mode. The director mediates between react_step and real MCP services:
+Score the individual runs: `semantic_failure` means the response failed a criterion; `error` means it could not be evaluated (latency may be null). Neither is `completed`. For [LAS BFCL fixtures](../../app/tests/prompt-prix/README.md), Prix's [JSONL loader](https://github.com/shanevcantwell/prompt-prix/blob/07e083f/prompt_prix/benchmarks/custom.py) drops `ground_truth` during normalization; a completed cell is not proof of an exact tool/argument match. See the [CLI parser and report exporters](https://github.com/shanevcantwell/prompt-prix/blob/07e083f/prompt_prix/cli.py). `--timeout` is per request; the caller owns the tournament deadline. There is no job ID to poll or cancel.
 
-1. Set up sandbox via filesystem MCP (known test files)
-2. Call `react_step(mock_tools={})` — model produces tool calls
-3. Receive `pending_tool_calls`, dispatch to filesystem/terminal MCP
-4. Feed tool results back as next `react_step` observation
-5. Loop until `completed=True`
-6. Verify outcome: `list_directory` confirms file operations succeeded
-7. Score: `compare_trajectories` on execution trace vs golden
-8. Teardown sandbox
+### Tier 2 Execution: Director-Mediated ReAct Loop
 
-**Why the director mediates:** prompt-prix doesn't need to know about LAS's MCP endpoints. Keeps the container wall clean.
+Tier 2 would reuse the same stateless MCP `react_step` that [ProjectDirector](PROJECT_DIRECTOR.md#what-prompt-prix-receives) uses. LAS owns the loop and real tool dispatch; Prix performs one model step per call.
 
-**Proven:** prompt-prix `react_step` tool-forwarding mode (`mock_tools=None`) returns `pending_tool_calls` instead of executing tools. Validated from LAS via MCP.
+1. Send `model_id`, `system_prompt`, `initial_message`, the prior `trace` (initially `[]`), OpenAI function definitions in `tools`, and `call_counter` (initially 0). Explicitly send `mock_tools: null` (Python `None`); `{}` selects mock dispatch, not forwarding.
+2. For `completed: false` in forwarding mode, `final_response` is null and `new_iterations` is empty. Dispatch each `pending_tool_calls` entry (`id`, `name`, `args`); append an iteration with that `tool_call`, its `iteration` number, `observation` and `success`. Send the updated trace and returned `call_counter` on the next call.
+3. For `completed: true`, read `final_response`; text-only completion and intercepted `DONE` both have no pending calls. `DONE` also returns `done_args` and `done_trace_entry`. Check the actual sandbox outcome before scoring: a completed step is not an evaluation verdict.
+
+The [LAS helper](../../app/src/mcp/react_step.py) parses the first MCP text item as JSON without checking the dictionary’s field types. A tool result flagged `isError` raises in the transport, but non-JSON text can become a `completed` reply. Validate the branch before dispatch or scoring.
+
+The helper’s `timeout` limits the [sync bridge](../../app/src/mcp/external_client.py) wait; LAS neither forwards it as Prix’s `timeout_seconds` nor cancels the scheduled future when the wait expires. A timeout or local cancellation does not confirm that inference stopped. See the [Prix tool reference](https://github.com/shanevcantwell/prompt-prix/blob/07e083f/docs/MCP_TOOLS.md) and [implemented ADR-CORE-064](../ADRs/implemented/ADR-CORE-064_Prompt-Prix-MCP-Integration.md#trace-schema-alignment) for the shared trace.
 
 ### Tier 3 Execution: Full LAS Integration
 
@@ -187,7 +192,7 @@ Results written to `./logs/evaluations/` and archived alongside normal workflow 
 
 ## Tool Access
 
-### MCP Services Used
+### Proposed Service and CLI Dependencies
 
 | MCP Service | Tools | Purpose |
 |-------------|-------|---------|
@@ -199,14 +204,12 @@ Results written to `./logs/evaluations/` and archived alongside normal workflow 
 
 ### Architectural Constraint: Drift Goes Through LAS
 
-Prompt-prix MCP's drift tools (`calculate_drift`, `analyze_variants`) delegate to semantic-chunker internally, but the prompt-prix-mcp container has no semantic-chunker connection. **Drift measurement must route through LAS's own semantic-chunker MCP.**
+The design calls semantic-chunker through LAS rather than requiring the Prix container to have its own semantic-chunker connection.
 
 ```
 WRONG:  Director → prompt-prix MCP → (no semantic-chunker) → FAIL
 RIGHT:  Director → semantic-chunker MCP → calculate_drift → OK
 ```
-
-**Proven:** `calculate_drift` via prompt-prix MCP returns "semantic-chunker not available". LAS's direct semantic-chunker MCP connection is operational.
 
 ---
 
@@ -252,7 +255,7 @@ Each layer catches what others miss. `SpecialistProfile` encodes which layers ar
 
 ## Example Flow: Tier 1 Battery Run
 
-**Trigger:** `POST /api/sleeptime/tournament`
+**Proposed trigger (not registered):** `POST /api/sleeptime/tournament`. The log lines below illustrate the design.
 
 ### Step 1: Load Configuration
 
@@ -267,7 +270,7 @@ Director reads tournament config specifying specialist role, candidate models, a
 [INFO] Battery completed in 142s
 ```
 
-prompt-prix CLI returns structured JSON with per-test pass/fail and latency. Director parses the results and applies the SpecialistProfile's `drift_tolerance` (0.28 for project_director) as the qualifying threshold.
+With `--runs 5`, the director would inspect each aggregate’s individual run results before using responses for drift scoring.
 
 ### Step 3: Score Survivors via Drift
 
@@ -291,7 +294,7 @@ Rankings written to `./logs/evaluations/tournament_project_director_20260211.jso
 
 ## Trigger Mechanisms
 
-### Phase 1: Explicit (Current Target)
+### Phase 1: Explicit (Proposed)
 
 ```
 POST /api/sleeptime/tournament
@@ -316,7 +319,7 @@ Deterministic, scriptable, no LLM deciding how to handle the request.
 
 ## GPU Resource Strategy
 
-`PooledLMStudioAdapter` with `local-inference-pool` provides least-loaded balancing across RTX 8000 + RTX 3090.
+For `local_pool`, [LIP v0.7.0](https://github.com/shanevcantwell/local-inference-pool/blob/v0.7.0/docs/CONSUMER_GUIDE.md) grants a server URL and charges one slot; LAS sends the inference request. Before ranking by model, compare the override used by the [pooled adapter](../../app/src/llm/pooled_adapter.py) for `submit` with the HTTP `model` in the [request builder](../../app/src/llm/local_inference_adapter.py), which starts with the configured model. Also check that each slot is released just once per grant: LAS reports connection errors and releases in `finally`, but [`report_server_error` on this pin](https://github.com/shanevcantwell/local-inference-pool/blob/v0.7.0/local_inference_pool/pool.py) already releases a slot.
 
 **Phase 1:** Time partitioning (simplest). Sleeptime runs overnight when no interactive contention. Pre-load 4 survivor models manually before tournament.
 
@@ -352,7 +355,7 @@ class SpecialistProfile:
     exemplar_source: str                                # "hand_crafted" | "archive_extracted"
 ```
 
-### API Endpoint (Phase 1)
+### Proposed API Endpoint (Not Registered)
 
 ```python
 @app.post("/api/sleeptime/tournament")
@@ -361,43 +364,13 @@ async def run_tournament(config: TournamentConfig):
     return {"status": "started", "task_id": str(task.get_name())}
 ```
 
-### External Dependencies
-
-| Dependency | Status | Notes |
-|------------|--------|-------|
-| prompt-prix CLI | **Smoke-tested** | Battery execution via `docker exec` proven |
-| prompt-prix MCP | **Smoke-tested** | `list_models` (59ms), `complete` (250ms), `react_step` tool-forwarding proven |
-| semantic-chunker MCP | **Available** | LAS has direct connection; prompt-prix MCP path blocked |
-| filesystem MCP | **Available** | Sandbox setup/teardown |
-| Tier 1 shell wrapper | **Written** | `scripts/run_tier1_battery.sh` (uncommitted, shelved for #170) |
-| Tier 2 eval runner | **Written** | `scripts/run_tier2_eval.py` (uncommitted, shelved for #170) |
-| 13-file benchmark | **Written** | `tests/prompt-prix/react_file_categorization_13_benchmark.json` (uncommitted) |
-| Model override on invoke | **Not built** | Needed for Tier 3 only |
-| react_step tool-forwarding | **Built & validated** | prompt-prix `mock_tools=None` returns `pending_tool_calls` |
-
----
-
 ## Key References
 
-| Document | Purpose |
-|----------|---------|
-| [sleeptime-architecture-options.md](../ADRs/proposed/sleeptime-architecture-options.md) | 8 decision levels from architecture discussion |
-| [PROPOSAL_Eval-Architecture-And-Sleeptime-Subgraph.md](../proposals/PROPOSAL_Eval-Architecture-And-Sleeptime-Subgraph.md) | Eval pipeline design, open questions |
-| ADR-CORE-049 | Facilitation-as-Tool (shared base pattern) |
-| ADR-CORE-056 | Model Tournament vision (profiles, archive extraction, validators) |
-| ADR-CORE-066 | Sleeptime Autonomous Orchestration (Phase 6 target) |
-| ADR-CORE-068 | Shared GPU Pool (PooledLMStudioAdapter, proven) |
-| [scripts/smoke_test_mcp.py](../../scripts/smoke_test_mcp.py) | MCP connectivity smoke test |
+The February 2026 design cited ADR-CORE-056 (model tournaments) and ADR-CORE-066 (background evaluation) as design inputs. It recorded a three-model, 15-test CLI smoke run at about 90 seconds and a forwarding-mode ReAct smoke test. Those are historical observations, not proof that this tournament wrapper is deployed or that the current checkout passes an end-to-end test.
 
-### Key Files (Existing — Uncommitted)
-
-| File | Purpose |
-|------|---------|
-| [scripts/run_tier1_battery.sh](../../scripts/run_tier1_battery.sh) | Shell wrapper for CLI battery runs |
-| [scripts/run_tier2_eval.py](../../scripts/run_tier2_eval.py) | Async Python runner for real filesystem dispatch |
-| [tests/prompt-prix/react_file_categorization_13_benchmark.json](../../tests/prompt-prix/react_file_categorization_13_benchmark.json) | 13-file/7-category benchmark (Tier 1 + Tier 2) |
-| [tests/prompt-prix/react_file_categorization_benchmark.json](../../tests/prompt-prix/react_file_categorization_benchmark.json) | 6-file/3-category benchmark (5 scenarios) |
-| [tests/prompt-prix/file_categorization_drift_tests.yaml](../../tests/prompt-prix/file_categorization_drift_tests.yaml) | Single-pass drift tests (4 cases) |
+- [LAS test batteries](../../app/tests/prompt-prix/README.md) — tracked fixtures and manual import. The Tier 1 wrapper and Tier 2 tournament runner described in this design do not ship here.
+- [LAS API reference](../API_REFERENCE.md) — registered graph run, stream and control routes, distinct from the proposed tournament trigger.
+- [MCP connectivity smoke test](../../scripts/smoke_test_mcp.py) — tests connectivity, not tournament execution.
 
 ### Key Files (Proposed — Not Yet Created)
 
@@ -413,7 +386,7 @@ async def run_tournament(config: TournamentConfig):
 
 ## Summary
 
-The SleeptimeDirector is an **external ReAct agent** that:
+The proposed SleeptimeDirector would be an **external ReAct agent** that:
 
 1. Receives a tournament configuration (specialist role, candidate models, test cases)
 2. Runs a three-tier evaluation pipeline with progressive filtering
